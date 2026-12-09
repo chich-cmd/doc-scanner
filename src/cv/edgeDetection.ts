@@ -76,48 +76,233 @@ export function scaleQuad(q: Quad, s: number): Quad {
   return q.map((p) => ({ x: p.x * s, y: p.y * s })) as Quad;
 }
 
-function largestQuadFromEdges(cv: CV, edges: CV, minArea: number, g: MatGuard): Quad | null {
-  const contours = g.track(new cv.MatVector());
-  const hierarchy = g.track(new cv.Mat());
-  cv.findContours(edges, contours, hierarchy, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE);
-  let best: Quad | null = null;
-  let bestArea = minArea;
-  const n = contours.size();
-  for (let i = 0; i < n; i++) {
-    const cnt = contours.get(i);
-    const hull = new cv.Mat();
-    const approx = new cv.Mat();
-    try {
-      const area = cv.contourArea(cnt);
-      if (area < bestArea * 0.5) continue; // cheap reject
-      cv.convexHull(cnt, hull, false, true);
-      const peri = cv.arcLength(hull, true);
-      for (const eps of [0.02, 0.03, 0.045, 0.06]) {
-        cv.approxPolyDP(hull, approx, eps * peri, true);
-        if (approx.rows === 4) break;
-      }
-      if (approx.rows !== 4) continue;
+/** Interior angles of a quad in degrees. */
+function quadAngles(q: Quad) {
+  return q.map((p, i) => {
+    const a = q[(i + 3) % 4];
+    const b = q[(i + 1) % 4];
+    const v1 = { x: a.x - p.x, y: a.y - p.y };
+    const v2 = { x: b.x - p.x, y: b.y - p.y };
+    const cos = (v1.x * v2.x + v1.y * v2.y) / (Math.hypot(v1.x, v1.y) * Math.hypot(v2.x, v2.y) || 1);
+    return (Math.acos(Math.max(-1, Math.min(1, cos))) * 180) / Math.PI;
+  });
+}
+
+/** A photographed sheet: convex, no extreme angles, sane side ratio. */
+function plausibleQuad(q: Quad) {
+  if (!isConvexQuad(q)) return false;
+  if (quadAngles(q).some((a) => a < 40 || a > 140)) return false;
+  const d = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y);
+  const w = (d(q[0], q[1]) + d(q[3], q[2])) / 2;
+  const h = (d(q[0], q[3]) + d(q[1], q[2])) / 2;
+  const r = Math.max(w, h) / Math.max(1, Math.min(w, h));
+  return r < 4;
+}
+
+/** Hull → 4 points: Douglas-Peucker with growing epsilon, optionally
+ *  falling back to the 4 extreme points (for blobs clipped by the frame). */
+function hullToQuad(cv: CV, hull: CV, allowExtreme: boolean): Quad | null {
+  const approx = new cv.Mat();
+  try {
+    const peri = cv.arcLength(hull, true);
+    let poly: Point[] | null = null; // last 5..8-gon seen
+    for (const eps of [0.02, 0.03, 0.045, 0.06, 0.08, 0.1]) {
+      cv.approxPolyDP(hull, approx, eps * peri, true);
       const pts: Point[] = [];
-      for (let k = 0; k < 4; k++) pts.push({ x: approx.data32S[k * 2], y: approx.data32S[k * 2 + 1] });
-      const q = orderQuad(pts);
-      const a = polygonArea(q);
-      if (a > bestArea && isConvexQuad(q)) {
-        bestArea = a;
-        best = q;
-      }
-    } finally {
-      cnt.delete();
-      hull.delete();
-      approx.delete();
+      for (let k = 0; k < approx.rows; k++) pts.push({ x: approx.data32S[k * 2], y: approx.data32S[k * 2 + 1] });
+      if (pts.length === 4) return orderQuad(pts);
+      if (pts.length < 4) break;
+      if (pts.length <= 8) poly = pts;
     }
+    if (!allowExtreme) return null;
+    // A sheet clipped by a frame corner shows up as a pentagon (or more):
+    // keep the 4 vertices that preserve the most area.
+    if (poly) {
+      let best: Point[] | null = null;
+      let bestA = 0;
+      const n = poly.length;
+      for (let a = 0; a < n; a++)
+        for (let b = a + 1; b < n; b++)
+          for (let c = b + 1; c < n; c++)
+            for (let d = c + 1; d < n; d++) {
+              const sub = [poly[a], poly[b], poly[c], poly[d]];
+              const ar = polygonArea(sub);
+              if (ar > bestA) {
+                bestA = ar;
+                best = sub;
+              }
+            }
+      if (best) return orderQuad(best);
+    }
+    const n = hull.rows;
+    if (n < 4) return null;
+    let tl = 0, tr = 0, br = 0, bl = 0;
+    const P = (i: number) => ({ x: hull.data32S[i * 2], y: hull.data32S[i * 2 + 1] });
+    for (let i = 1; i < n; i++) {
+      const p = P(i);
+      if (p.x + p.y < P(tl).x + P(tl).y) tl = i;
+      if (p.x + p.y > P(br).x + P(br).y) br = i;
+      if (p.x - p.y > P(tr).x - P(tr).y) tr = i;
+      if (p.x - p.y < P(bl).x - P(bl).y) bl = i;
+    }
+    if (new Set([tl, tr, br, bl]).size < 4) return null;
+    return [P(tl), P(tr), P(br), P(bl)];
+  } finally {
+    approx.delete();
   }
-  return best;
+}
+
+interface Candidate {
+  quad: Quad;
+  area: number;
+}
+
+/** Collects every plausible document quad from a binary image. */
+function collectQuads(
+  cv: CV,
+  bin: CV,
+  minArea: number,
+  mode: CV,
+  allowExtreme: boolean,
+  out: Candidate[],
+) {
+  const contours = new cv.MatVector();
+  const hierarchy = new cv.Mat();
+  try {
+    cv.findContours(bin, contours, hierarchy, mode, cv.CHAIN_APPROX_SIMPLE);
+    const n = contours.size();
+    for (let i = 0; i < n; i++) {
+      const cnt = contours.get(i);
+      const hull = new cv.Mat();
+      try {
+        if (cv.contourArea(cnt) < minArea * 0.6 && !allowExtreme) continue;
+        cv.convexHull(cnt, hull, false, true);
+        const hullArea = cv.contourArea(hull);
+        if (hullArea < minArea) continue;
+        const q = hullToQuad(cv, hull, allowExtreme);
+        if (!q || !plausibleQuad(q)) continue;
+        const area = polygonArea(q);
+        // The quad must actually describe the shape (no wild over/undershoot).
+        const fit = hullArea / area;
+        if (area < minArea || fit < 0.85 || fit > 1.18) continue;
+        out.push({ quad: q, area });
+      } finally {
+        cnt.delete();
+        hull.delete();
+      }
+    }
+  } finally {
+    contours.delete();
+    hierarchy.delete();
+  }
 }
 
 /**
- * Finds the largest document-like quadrilateral in an RGBA/RGB/gray Mat.
- * Works on a downscaled copy (long side ~ `workSize`) for speed; returns
- * corners in the input Mat's coordinates, or null when nothing plausible.
+ * How well a quad's sides sit on a real brightness boundary: for points along
+ * each side, compares the blurred intensity just inside vs just outside.
+ * Sides lying on the image border (sheet cut off by the frame) are skipped.
+ * Returns the mean support of the checked sides (0..1), or -1 when fewer than
+ * two sides could be checked.
+ */
+function isFrameCorner(p: Point, W: number, H: number) {
+  const m = 4;
+  return (p.x <= m || p.x >= W - 1 - m) && (p.y <= m || p.y >= H - 1 - m);
+}
+
+function edgeSupport(gray: Uint8Array, W: number, H: number, q: Quad): number {
+  const cx = q.reduce((s, p) => s + p.x, 0) / 4;
+  const cy = q.reduce((s, p) => s + p.y, 0) / 4;
+  const at = (x: number, y: number) => {
+    const xi = Math.min(W - 1, Math.max(0, Math.round(x)));
+    const yi = Math.min(H - 1, Math.max(0, Math.round(y)));
+    return gray[yi * W + xi];
+  };
+  const m = 3; // px
+  const onBorder = (a: Point, b: Point) =>
+    (a.x <= m && b.x <= m) || (a.y <= m && b.y <= m) || (a.x >= W - 1 - m && b.x >= W - 1 - m) || (a.y >= H - 1 - m && b.y >= H - 1 - m);
+  let sum = 0;
+  let sides = 0;
+  let minSide = 1;
+  const sideOk: number[] = [];
+  const sideStrong: number[] = [];
+  for (let i = 0; i < 4; i++) {
+    const a = q[i];
+    const b = q[(i + 1) % 4];
+    if (onBorder(a, b)) continue;
+    const len = Math.hypot(b.x - a.x, b.y - a.y);
+    if (len < 8) continue;
+    let nx = -(b.y - a.y) / len;
+    let ny = (b.x - a.x) / len;
+    const mx = (a.x + b.x) / 2;
+    const my = (a.y + b.y) / 2;
+    if (nx * (cx - mx) + ny * (cy - my) < 0) {
+      nx = -nx;
+      ny = -ny;
+    } // n points inwards
+    // A side ending in a frame corner usually comes from a sheet clipped by
+    // the picture: its 4-point approximation drifts near that corner, so only
+    // check the half away from the corner, with a wider search window.
+    const aCorner = isFrameCorner(a, W, H);
+    const bCorner = isFrameCorner(b, W, H);
+    if (aCorner && bCorner) continue;
+    const t0 = bCorner ? 0 : aCorner ? 0.5 : 0;
+    const t1 = bCorner ? 0.5 : 1;
+    const win = aCorner || bCorner ? 8 : 2;
+    const N = 32;
+    let ok = 0;
+    let strong = 0;
+    let used = 0;
+    for (let k = 2; k < N - 1; k++) {
+      const t = k / N;
+      if (t < t0 || t > t1) continue;
+      const x = a.x + (b.x - a.x) * t;
+      const y = a.y + (b.y - a.y) * t;
+      // ignore samples on the frame (clipped sheets)
+      if (x < m || y < m || x > W - 1 - m || y > H - 1 - m) continue;
+      used++;
+      // Paper is brighter than what surrounds it: signed contrast, searched
+      // within a small window across the side.
+      let best = -255;
+      for (let o = -win; o <= win; o += 2) {
+        const px = x + nx * o;
+        const py = y + ny * o;
+        for (const d of [2, 3, 5]) {
+          const inside = at(px + nx * d, py + ny * d);
+          const outside = at(px - nx * d, py - ny * d);
+          best = Math.max(best, inside - outside);
+        }
+      }
+      if (best >= 7) ok++;
+      if (best >= 20) strong++;
+    }
+    if (used < (N * (t1 - t0)) / 3) continue;
+    sideOk.push(ok / used);
+    sideStrong.push(strong / used);
+    sides++;
+  }
+  if (sides < 2) return -1;
+  // With only two visible sides (sheet runs off two frame edges) a pair of
+  // background lines could fake it, so demand a strong paper/desk contrast.
+  const sup = sides >= 3 ? sideOk : sideStrong;
+  for (const v of sup) {
+    minSide = Math.min(minSide, v);
+    sum += v;
+  }
+  // Every visible side must sit on a boundary (kills quads that cut across
+  // the page or wander into the background).
+  return minSide < 0.45 ? 0 : sum / sides;
+}
+
+/**
+ * Finds the document (the sheet of paper, not boxes printed on it) in an
+ * RGBA/RGB/gray Mat. Candidates from several strategies are pooled and the
+ * LARGEST plausible quad wins — the sheet always encloses any printed table
+ * or text block, so "largest" means "outer paper edge".
+ *   1. Canny on blurred gray at several thresholds (strong → faint edges)
+ *   2. Canny on a histogram-equalized image (low-contrast desks)
+ *   3. Brightness segmentation (paper = bright blob), also finds sheets that
+ *      run off the frame because the blob is closed by the image border.
+ * Returns corners in input coordinates, or null when nothing plausible.
  */
 export function detectDocument(cv: CV, src: CV, workSize = 480, minAreaRatio = 0.12): Quad | null {
   const g = new MatGuard();
@@ -126,6 +311,8 @@ export function detectDocument(cv: CV, src: CV, workSize = 480, minAreaRatio = 0
     const small = g.track(new cv.Mat());
     if (scale < 1) cv.resize(src, small, new cv.Size(Math.round(src.cols * scale), Math.round(src.rows * scale)), 0, 0, cv.INTER_AREA);
     else src.copyTo(small);
+    const W = small.cols;
+    const H = small.rows;
 
     const gray = g.track(new cv.Mat());
     const ch = small.channels();
@@ -135,38 +322,70 @@ export function detectDocument(cv: CV, src: CV, workSize = 480, minAreaRatio = 0
 
     const blur = g.track(new cv.Mat());
     cv.GaussianBlur(gray, blur, new cv.Size(5, 5), 0);
-    // Close small gaps (text, glare) so the page reads as one bright blob.
-    const kernel = g.track(cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(5, 5)));
-    const closed = g.track(new cv.Mat());
-    cv.morphologyEx(blur, closed, cv.MORPH_CLOSE, kernel, new cv.Point(-1, -1), 2);
+    const eq = g.track(new cv.Mat());
+    cv.equalizeHist(blur, eq);
+    cv.GaussianBlur(eq, eq, new cv.Size(5, 5), 0);
 
-    const minArea = small.cols * small.rows * minAreaRatio;
+    const minArea = W * H * minAreaRatio;
+    const k3 = g.track(cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(3, 3)));
     const edges = g.track(new cv.Mat());
-    let quad: Quad | null = null;
+    const cands: Candidate[] = [];
 
-    // Strategy 1: Canny edges (dilated to connect broken borders).
-    for (const [lo, hi] of [
-      [40, 120],
-      [20, 70],
-      [75, 200],
-    ]) {
-      cv.Canny(closed, edges, lo, hi);
-      cv.dilate(edges, edges, kernel, new cv.Point(-1, -1), 1);
-      quad = largestQuadFromEdges(cv, edges, minArea, g);
-      if (quad) break;
+    // 1 + 2: edge maps
+    const edgeRuns: [CV, number, number][] = [
+      [blur, 75, 200],
+      [blur, 40, 120],
+      [blur, 20, 60],
+      [blur, 10, 30],
+      [eq, 50, 150],
+      [eq, 25, 80],
+    ];
+    const white = new cv.Scalar(255);
+    for (const [img, lo, hi] of edgeRuns) {
+      cv.Canny(img, edges, lo, hi);
+      cv.dilate(edges, edges, k3, new cv.Point(-1, -1), 1);
+      collectQuads(cv, edges, minArea, cv.RETR_LIST, false, cands);
+      // Same edges closed by the frame: a sheet running off the picture
+      // becomes a closed (clipped) shape.
+      cv.rectangle(edges, new cv.Point(0, 0), new cv.Point(W - 1, H - 1), white, 1);
+      collectQuads(cv, edges, minArea, cv.RETR_LIST, true, cands);
     }
-    // Strategy 2: Otsu binarization (bright paper on darker background).
-    if (!quad) {
-      cv.threshold(closed, edges, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
-      quad = largestQuadFromEdges(cv, edges, minArea, g);
+
+    // 3: bright-paper segmentation (Otsu), text/table lines filled by closing.
+    const bin = g.track(new cv.Mat());
+    const kBig = g.track(cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(Math.max(9, Math.round(W / 25)), Math.max(9, Math.round(W / 25)))));
+    for (const img of [blur, eq]) {
+      cv.threshold(img, bin, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
+      cv.morphologyEx(bin, bin, cv.MORPH_CLOSE, kBig);
+      cv.morphologyEx(bin, bin, cv.MORPH_OPEN, k3, new cv.Point(-1, -1), 2);
+      collectQuads(cv, bin, minArea, cv.RETR_EXTERNAL, true, cands);
     }
-    if (!quad) return null;
-    // Edges were dilated, so the contour sits on the outside of the border:
+
+    if (!cands.length) return null;
+    // Verify each candidate against the image: its sides must lie on real
+    // brightness boundaries (paper brighter than its surroundings).
+    const gdata = blur.data as Uint8Array;
+    const frame = W * H;
+    const scored = cands
+      .map((c) => ({ ...c, s: edgeSupport(gdata, W, H, c.quad) }))
+      .filter((c) => c.s >= 0.6 && c.area < frame * 0.97);
+    if (!scored.length) return null;
+    // Bigger is better (the sheet encloses printed boxes), but a weakly
+    // supported outline is heavily penalized.
+    const value = (c: { area: number; s: number }) => c.area * c.s ** 4;
+    let pick = scored[0];
+    for (const c of scored) if (value(c) > value(pick)) pick = c;
+    const quad = pick.quad;
+
+    // Edges were dilated, so contours sit just outside the border:
     // pull corners ~0.8% towards the centre to avoid a strip of background.
     const cx = quad.reduce((s, p) => s + p.x, 0) / 4;
     const cy = quad.reduce((s, p) => s + p.y, 0) / 4;
-    const k = 0.008;
-    const inset = quad.map((p) => ({ x: p.x + (cx - p.x) * k * 2, y: p.y + (cy - p.y) * k * 2 })) as Quad;
+    const k = 0.016;
+    const inset = quad.map((p) => ({
+      x: Math.min(W, Math.max(0, p.x + (cx - p.x) * k)),
+      y: Math.min(H, Math.max(0, p.y + (cy - p.y) * k)),
+    })) as Quad;
     return scaleQuad(inset, 1 / scale);
   } finally {
     g.release();

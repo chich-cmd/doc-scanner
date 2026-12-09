@@ -150,6 +150,7 @@ export function CameraScreen({ route, navigate }: { route: Extract<Route, { name
 
     const tick = () => {
       if (stopped) return;
+      const started = performance.now();
       const v = videoRef.current;
       const cv = getCvSync();
       if (cv && v && v.videoWidth && !document.hidden) {
@@ -179,7 +180,9 @@ export function CameraScreen({ route, navigate }: { route: Extract<Route, { name
         }
         draw();
       }
-      timer = window.setTimeout(tick, DETECT_INTERVAL);
+      // Adaptive pacing: slow phones get more idle time so the preview stays smooth.
+      const spent = performance.now() - started;
+      timer = window.setTimeout(tick, Math.max(DETECT_INTERVAL, spent * 1.5));
     };
     tick();
     const onResize = () => draw();
