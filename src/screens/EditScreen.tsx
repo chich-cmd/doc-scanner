@@ -24,6 +24,7 @@ import {
   IconRotL,
   IconRotR,
   IconScan,
+  IconShare,
   IconSliders,
   IconUndo,
   IconWand,
@@ -273,6 +274,30 @@ export function EditScreen({
     patch({ corners: q.map((p) => ({ x: p.x * s, y: p.y * s })) as Quad });
   };
 
+  // Exports the untouched original photo (e.g. to send it for a bug report).
+  const shareOriginal = async () => {
+    if (!page) return;
+    const blob = await getBlob(page.id, 'original');
+    if (!blob) return;
+    const file = new File([blob], `original_${index + 1}.jpg`, { type: 'image/jpeg' });
+    try {
+      if (navigator.canShare?.({ files: [file] })) {
+        await navigator.share({ files: [file] });
+        return;
+      }
+    } catch (e) {
+      if ((e as DOMException)?.name === 'AbortError') return;
+    }
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = file.name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30_000);
+  };
+
   const applyFilterAll = async () => {
     if (!draft) return;
     setDefaultFilter(draft.filter);
@@ -392,6 +417,7 @@ export function EditScreen({
       {/* tool panel */}
       <div className="min-h-[118px] px-4 pt-2">
         {tab === 'crop' && (
+          <div className="flex flex-col items-center gap-2">
           <div className="flex items-center justify-center gap-2">
             <ToolChip onClick={autoDetect} icon={<IconScan width={18} />} label="자동 감지" />
             <ToolChip
@@ -400,6 +426,10 @@ export function EditScreen({
               label="전체 선택"
             />
             <ToolChip onClick={() => switchTab('filter')} icon={<IconCheck width={18} />} label="적용" primary />
+          </div>
+            <button onClick={shareOriginal} className="flex items-center gap-1 text-[11px] text-neutral-400 underline-offset-2 active:text-white">
+              <IconShare width={13} height={13} /> 원본 사진 공유 / 저장
+            </button>
           </div>
         )}
 
