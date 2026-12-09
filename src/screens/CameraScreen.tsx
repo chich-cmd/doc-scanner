@@ -4,6 +4,7 @@ import { usePages } from '../store/PagesContext';
 import { getCvSync } from '../lib/opencv';
 import { ctx2d, createCanvas, releaseCanvas } from '../lib/image';
 import { detectFromImageData } from '../cv/edgeDetection';
+import { QuadStabilizer } from '../cv/stabilizer';
 import { ingestFile, ingestSource } from '../lib/ingest';
 import type { Quad } from '../types';
 import { CvBadge, ProgressOverlay, toast } from '../components/Overlay';
@@ -109,8 +110,8 @@ export function CameraScreen({ route, navigate }: { route: Extract<Route, { name
     if (camState !== 'live') return;
     const work = createCanvas(DETECT_SIZE, DETECT_SIZE);
     let timer = 0;
-    let misses = 0;
     let stopped = false;
+    const stab = new QuadStabilizer();
 
     const draw = () => {
       const ov = overlayRef.current;
@@ -163,18 +164,10 @@ export function CameraScreen({ route, navigate }: { route: Extract<Route, { name
         ctx.drawImage(v, 0, 0, w, h);
         try {
           const q = detectFromImageData(cv, ctx.getImageData(0, 0, w, h), DETECT_SIZE, 0.15);
-          if (q) {
-            misses = 0;
-            const vq = q.map((p) => ({ x: p.x / sc, y: p.y / sc })) as Quad;
-            const prev = quadRef.current?.q;
-            // Light temporal smoothing to reduce jitter.
-            const sm = prev
-              ? (vq.map((p, i) => ({ x: prev[i].x * 0.4 + p.x * 0.6, y: prev[i].y * 0.4 + p.y * 0.6 })) as Quad)
-              : vq;
-            quadRef.current = { q: sm, t: performance.now() };
-          } else if (++misses >= 3) {
-            quadRef.current = null;
-          }
+          const vq = q ? (q.map((p) => ({ x: p.x / sc, y: p.y / sc })) as Quad) : null;
+          // Stabilized: no jumping between competing detections.
+          const shown = stab.push(vq, Math.hypot(v.videoWidth, v.videoHeight));
+          quadRef.current = shown ? { q: shown, t: performance.now() } : null;
         } catch (e) {
           console.warn(e);
         }

@@ -378,7 +378,7 @@ export function findGutter(d: Uint8Array, cols: number, rows: number, thin = tru
  * inner margins of two facing pages). Returns the split column fraction
  * (darkest column inside the band) or null.
  */
-export function findGap(d: Uint8Array, cols: number, rows: number): number | null {
+export function findGap(d: Uint8Array, cols: number, rows: number): { f: number; w: number } | null {
   const y0 = Math.floor(rows * 0.08);
   const y1 = Math.ceil(rows * 0.92);
   const vals: number[] = [];
@@ -414,14 +414,14 @@ export function findGap(d: Uint8Array, cols: number, rows: number): number | nul
     while (e < cols && blank(e)) e++;
     const w = e - x;
     if (w >= minW && w <= maxW) {
+      // Real text on both sides: many inked columns, not a single rule line.
       let l = 0;
       let r = 0;
       for (let k = 1; k <= side; k++) {
-        l += ink[Math.max(0, x - k)];
-        r += ink[Math.min(cols - 1, e - 1 + k)];
+        if (ink[Math.max(0, x - k)] > 0.02) l++;
+        if (ink[Math.min(cols - 1, e - 1 + k)] > 0.02) r++;
       }
-      // real text on both sides
-      if (l / side > 0.02 && r / side > 0.02 && (!best || w > best.w)) {
+      if (l >= side * 0.3 && r >= side * 0.3 && (!best || w > best.w)) {
         let c = x;
         for (let k = x; k < e; k++) if (mean[k] < mean[c]) c = k;
         // no visible fold line → split in the middle of the blank band
@@ -431,7 +431,7 @@ export function findGap(d: Uint8Array, cols: number, rows: number): number | nul
     }
     x = e + 1;
   }
-  return best ? best.c / cols : null;
+  return best ? { f: best.c / cols, w: best.w / cols } : null;
 }
 
 /** Rectifies `gray` inside quad q to a small image (for page analysis). */
@@ -471,25 +471,53 @@ function splitAtGutter(cv: CV, gray: CV, q: Quad): { quad: Quad; gutterSide: Sid
     const touches = (part: Quad) => part.some((p) => p.x <= 4 || p.y <= 4 || p.x >= W - 5 || p.y >= H - 5);
     // a = left/top part, b = right/bottom part. Returns the kept part and the
     // side of it that lies on the gutter.
-    const choose = (a: Quad, b: Quad, aSide: Side, bSide: Side) => {
+    //  - one part runs into the frame (neighbouring page partly in view):
+    //    keep the other one;
+    //  - otherwise (whole spread visible, or both cut) keep the page the user
+    //    is aiming at (contains the frame centre), if the fold evidence is
+    //    strong enough not to be a column gap.
+    const inside = (quad: Quad, x: number, y: number) => {
+      let sign = 0;
+      for (let i = 0; i < 4; i++) {
+        const a = quad[i];
+        const b = quad[(i + 1) % 4];
+        const c = Math.sign((b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x));
+        if (c === 0) continue;
+        if (sign === 0) sign = c;
+        else if (c !== sign) return false;
+      }
+      return true;
+    };
+    const choose = (a: Quad, b: Quad, aSide: Side, bSide: Side, strong: boolean) => {
       const ta = touches(a);
       const tb = touches(b);
-      const keep = ta && !tb ? b : tb && !ta ? a : null;
+      let keep: Quad | null = ta && !tb ? b : tb && !ta ? a : null;
+      if (!keep && strong) {
+        if (inside(a, W / 2, H / 2)) keep = a;
+        else if (inside(b, W / 2, H / 2)) keep = b;
+      }
       if (!keep || polygonArea(keep) < polygonArea(q) * 0.25) return null;
       return { quad: keep, gutterSide: keep === a ? aSide : bSide };
     };
-    const fv = findGutter(rect.data as Uint8Array, RW, RH) ?? findGap(rect.data as Uint8Array, RW, RH);
+    const line = findGutter(rect.data as Uint8Array, RW, RH);
+    const gap = line === null ? findGap(rect.data as Uint8Array, RW, RH) : null;
+    const fv = line ?? gap?.f ?? null;
     if (fv !== null) {
       const top = back(fv * RW, 0);
       const bot = back(fv * RW, RH);
-      const r = choose([q[0], top, bot, q[3]], [top, q[1], q[2], bot], 'right', 'left');
+      // Lines alone can be table rules: only the wide blank band between two
+      // facing pages' text counts as evidence for picking a page without a
+      // frame cue.
+      const gapAlways = gap ?? findGap(rect.data as Uint8Array, RW, RH);
+      const strong = gapAlways !== null && gapAlways.w >= 0.07;
+      const r = choose([q[0], top, bot, q[3]], [top, q[1], q[2], bot], 'right', 'left', strong);
       if (r) return r;
     }
     const fh = findGutter(rectT.data as Uint8Array, RH, RW, false);
     if (fh !== null) {
       const left = back(0, fh * RH);
       const right = back(RW, fh * RH);
-      const r = choose([q[0], q[1], right, left], [left, right, q[2], q[3]], 'bottom', 'top');
+      const r = choose([q[0], q[1], right, left], [left, right, q[2], q[3]], 'bottom', 'top', true);
       if (r) return r;
     }
     return { quad: q, gutterSide: null };
