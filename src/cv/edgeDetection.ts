@@ -301,7 +301,7 @@ function edgeSupport(gray: Uint8Array, W: number, H: number, q: Quad): number {
  * the margins, so they are not mistaken for a fold). Returns the column
  * fraction (0..1) or null.
  */
-function findGutter(d: Uint8Array, cols: number, rows: number): number | null {
+export function findGutter(d: Uint8Array, cols: number, rows: number, thin = true): number | null {
   const prof = (ya: number, yb: number, r: number) => {
     const p = new Float32Array(cols);
     for (let y = ya; y < yb; y++) for (let x = 0; x < cols; x++) p[x] += d[y * cols + x];
@@ -322,8 +322,13 @@ function findGutter(d: Uint8Array, cols: number, rows: number): number | null {
     }
     return s;
   };
-  const near = Math.max(3, Math.round(cols * 0.015));
-  const far = Math.round(cols * 0.06);
+  // thin=false only accepts wide shading (used across text lines, where
+  // every text line would otherwise look like a thin fold).
+  const near = thin ? Math.max(3, Math.round(cols * 0.015)) : Math.round(cols * 0.05);
+  const far = thin ? Math.round(cols * 0.06) : Math.round(cols * 0.12);
+  const smooth = thin ? 1 : Math.max(3, Math.round(cols / 40));
+  const minWhole = thin ? 8 : 18;
+  const minBand = thin ? 6 : 10;
   const depthAt = (p: Float32Array, c: number) => {
     let l = 0;
     let r = 0;
@@ -334,12 +339,12 @@ function findGutter(d: Uint8Array, cols: number, rows: number): number | null {
     const n = far - near + 1;
     return Math.min(l / n, r / n) - p[c];
   };
-  const whole = prof(Math.floor(rows * 0.1), Math.ceil(rows * 0.9), 1);
+  const whole = prof(Math.floor(rows * 0.1), Math.ceil(rows * 0.9), smooth);
   // candidate columns: local maxima of valley depth
   const cand: { c: number; d: number }[] = [];
   for (let c = Math.round(cols * 0.08); c <= Math.round(cols * 0.92); c++) {
     const dd = depthAt(whole, c);
-    if (dd >= 8 && dd >= depthAt(whole, c - 1) && dd >= depthAt(whole, c + 1)) cand.push({ c, d: dd });
+    if (dd >= minWhole && dd >= depthAt(whole, c - 1) && dd >= depthAt(whole, c + 1)) cand.push({ c, d: dd });
   }
   cand.sort((a, b) => b.d - a.d);
   const bands = 12;
@@ -351,18 +356,80 @@ function findGutter(d: Uint8Array, cols: number, rows: number): number | null {
     let first = false;
     let last = false;
     for (let b = 0; b < bands; b++) {
-      const p = prof(Math.round(y0 + b * bh), Math.round(y0 + (b + 1) * bh), 1);
+      const p = prof(Math.round(y0 + b * bh), Math.round(y0 + (b + 1) * bh), smooth);
       let dmax = -255;
       for (let x = c - near; x <= c + near; x++) if (x >= 0 && x < cols) dmax = Math.max(dmax, depthAt(p, x));
-      if (dmax >= 6) {
+      if (dmax >= minBand) {
         hits++;
-        if (b === 0) first = true;
-        if (b === bands - 1) last = true;
+        if (b <= 1) first = true;
+        if (b >= bands - 2) last = true;
       }
     }
     if (hits >= bands - 2 && first && last && (!best || hits > best.hits || (hits === best.hits && dd > best.d))) {
       best = { c, hits, d: dd };
     }
+  }
+  return best ? best.c / cols : null;
+}
+
+/**
+ * Second gutter cue that survives even when the fold line itself is faint: a
+ * wide blank band running the full height between two blocks of text (the
+ * inner margins of two facing pages). Returns the split column fraction
+ * (darkest column inside the band) or null.
+ */
+export function findGap(d: Uint8Array, cols: number, rows: number): number | null {
+  const y0 = Math.floor(rows * 0.08);
+  const y1 = Math.ceil(rows * 0.92);
+  const vals: number[] = [];
+  for (let y = y0; y < y1; y += 3) for (let x = 0; x < cols; x += 3) vals.push(d[y * cols + x]);
+  vals.sort((a, b) => a - b);
+  const paper = vals[Math.floor(vals.length * 0.9)] ?? 255;
+  const inkT = paper - Math.max(45, paper * 0.25);
+  const ink = new Float32Array(cols);
+  const mean = new Float32Array(cols);
+  for (let x = 0; x < cols; x++) {
+    let n = 0;
+    let s = 0;
+    for (let y = y0; y < y1; y++) {
+      const v = d[y * cols + x];
+      if (v < inkT) n++;
+      s += v;
+    }
+    ink[x] = n / (y1 - y0);
+    mean[x] = s / (y1 - y0);
+  }
+  const blank = (x: number) => ink[x] < 0.004;
+  const minW = Math.round(cols * 0.05);
+  const maxW = Math.round(cols * 0.28);
+  const side = Math.round(cols * 0.12);
+  let best: { c: number; w: number } | null = null;
+  let x = Math.round(cols * 0.1);
+  while (x < cols * 0.9) {
+    if (!blank(x)) {
+      x++;
+      continue;
+    }
+    let e = x;
+    while (e < cols && blank(e)) e++;
+    const w = e - x;
+    if (w >= minW && w <= maxW) {
+      let l = 0;
+      let r = 0;
+      for (let k = 1; k <= side; k++) {
+        l += ink[Math.max(0, x - k)];
+        r += ink[Math.min(cols - 1, e - 1 + k)];
+      }
+      // real text on both sides
+      if (l / side > 0.02 && r / side > 0.02 && (!best || w > best.w)) {
+        let c = x;
+        for (let k = x; k < e; k++) if (mean[k] < mean[c]) c = k;
+        // no visible fold line → split in the middle of the blank band
+        if (mean[c] > Math.max(mean[x], mean[e - 1]) - 3) c = Math.round((x + e) / 2);
+        best = { c, w };
+      }
+    }
+    x = e + 1;
   }
   return best ? best.c / cols : null;
 }
@@ -411,14 +478,14 @@ function splitAtGutter(cv: CV, gray: CV, q: Quad): { quad: Quad; gutterSide: Sid
       if (!keep || polygonArea(keep) < polygonArea(q) * 0.25) return null;
       return { quad: keep, gutterSide: keep === a ? aSide : bSide };
     };
-    const fv = findGutter(rect.data as Uint8Array, RW, RH);
+    const fv = findGutter(rect.data as Uint8Array, RW, RH) ?? findGap(rect.data as Uint8Array, RW, RH);
     if (fv !== null) {
       const top = back(fv * RW, 0);
       const bot = back(fv * RW, RH);
       const r = choose([q[0], top, bot, q[3]], [top, q[1], q[2], bot], 'right', 'left');
       if (r) return r;
     }
-    const fh = findGutter(rectT.data as Uint8Array, RH, RW);
+    const fh = findGutter(rectT.data as Uint8Array, RH, RW, false);
     if (fh !== null) {
       const left = back(0, fh * RH);
       const right = back(RW, fh * RH);
