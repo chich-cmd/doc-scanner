@@ -295,20 +295,18 @@ function edgeSupport(gray: Uint8Array, W: number, H: number, q: Quad): number {
 }
 
 /**
- * Looks for a dark "valley" running across the whole profile direction — the
- * shaded gutter of an open book — in a rectified gray image (rows x cols).
- * Returns the column fraction (0..1) or null.
+ * Looks for a book gutter in a rectified gray image (rows x cols): a dark
+ * valley — wide shading or a thin fold line — that runs through the WHOLE
+ * height, including the top and bottom margins (printed table rules stop at
+ * the margins, so they are not mistaken for a fold). Returns the column
+ * fraction (0..1) or null.
  */
 function findGutter(d: Uint8Array, cols: number, rows: number): number | null {
-  const y0 = Math.floor(rows * 0.1);
-  const y1 = Math.ceil(rows * 0.9);
-  const bands = 8;
-  const prof = (ya: number, yb: number) => {
+  const prof = (ya: number, yb: number, r: number) => {
     const p = new Float32Array(cols);
     for (let y = ya; y < yb; y++) for (let x = 0; x < cols; x++) p[x] += d[y * cols + x];
     for (let x = 0; x < cols; x++) p[x] /= Math.max(1, yb - ya);
-    // box smoothing (suppresses thin printed rules, keeps wide shading)
-    const r = Math.max(2, Math.round(cols / 60));
+    if (r <= 0) return p;
     const s = new Float32Array(cols);
     for (let x = 0; x < cols; x++) {
       let acc = 0;
@@ -324,8 +322,8 @@ function findGutter(d: Uint8Array, cols: number, rows: number): number | null {
     }
     return s;
   };
-  const near = Math.round(cols * 0.05);
-  const far = Math.round(cols * 0.12);
+  const near = Math.max(3, Math.round(cols * 0.015));
+  const far = Math.round(cols * 0.06);
   const depthAt = (p: Float32Array, c: number) => {
     let l = 0;
     let r = 0;
@@ -336,27 +334,55 @@ function findGutter(d: Uint8Array, cols: number, rows: number): number | null {
     const n = far - near + 1;
     return Math.min(l / n, r / n) - p[c];
   };
-  const whole = prof(y0, y1);
-  let best = -1;
-  let bestD = 0;
-  for (let c = Math.round(cols * 0.15); c <= Math.round(cols * 0.85); c++) {
+  const whole = prof(Math.floor(rows * 0.1), Math.ceil(rows * 0.9), 1);
+  // candidate columns: local maxima of valley depth
+  const cand: { c: number; d: number }[] = [];
+  for (let c = Math.round(cols * 0.08); c <= Math.round(cols * 0.92); c++) {
     const dd = depthAt(whole, c);
-    if (dd > bestD) {
-      bestD = dd;
-      best = c;
+    if (dd >= 8 && dd >= depthAt(whole, c - 1) && dd >= depthAt(whole, c + 1)) cand.push({ c, d: dd });
+  }
+  cand.sort((a, b) => b.d - a.d);
+  const bands = 12;
+  const y0 = rows * 0.02;
+  const bh = (rows * 0.96) / bands;
+  let best: { c: number; hits: number; d: number } | null = null;
+  for (const { c, d: dd } of cand.slice(0, 6)) {
+    let hits = 0;
+    let first = false;
+    let last = false;
+    for (let b = 0; b < bands; b++) {
+      const p = prof(Math.round(y0 + b * bh), Math.round(y0 + (b + 1) * bh), 1);
+      let dmax = -255;
+      for (let x = c - near; x <= c + near; x++) if (x >= 0 && x < cols) dmax = Math.max(dmax, depthAt(p, x));
+      if (dmax >= 6) {
+        hits++;
+        if (b === 0) first = true;
+        if (b === bands - 1) last = true;
+      }
+    }
+    if (hits >= bands - 2 && first && last && (!best || hits > best.hits || (hits === best.hits && dd > best.d))) {
+      best = { c, hits, d: dd };
     }
   }
-  if (best < 0 || bestD < 18) return null;
-  // The gutter spans the full height: most horizontal bands must show it.
-  let hits = 0;
-  const bh = (y1 - y0) / bands;
-  for (let b = 0; b < bands; b++) {
-    const p = prof(Math.round(y0 + b * bh), Math.round(y0 + (b + 1) * bh));
-    let dmax = -255;
-    for (let c = best - near; c <= best + near; c++) if (c >= 0 && c < cols) dmax = Math.max(dmax, depthAt(p, c));
-    if (dmax >= 10) hits++;
-  }
-  return hits >= bands - 2 ? best / cols : null;
+  return best ? best.c / cols : null;
+}
+
+/** Rectifies `gray` inside quad q to a small image (for page analysis). */
+function rectify(cv: CV, gray: CV, q: Quad, g: MatGuard, RW = 240) {
+  const { w, h } = warpedSize(q);
+  const RH = Math.max(40, Math.round((RW * h) / w));
+  const srcPts = g.track(cv.matFromArray(4, 1, cv.CV_32FC2, q.flatMap((p) => [p.x, p.y])));
+  const dstPts = g.track(cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, RW, 0, RW, RH, 0, RH]));
+  const M = g.track(cv.getPerspectiveTransform(srcPts, dstPts));
+  const Minv = g.track(cv.getPerspectiveTransform(dstPts, srcPts));
+  const rect = g.track(new cv.Mat());
+  cv.warpPerspective(gray, rect, M, new cv.Size(RW, RH), cv.INTER_AREA, cv.BORDER_REPLICATE, new cv.Scalar());
+  const m = Minv.data64F as Float64Array;
+  const back = (x: number, y: number): Point => {
+    const z = m[6] * x + m[7] * y + m[8];
+    return { x: (m[0] * x + m[1] * y + m[2]) / z, y: (m[3] * x + m[4] * y + m[5]) / z };
+  };
+  return { rect, RW, RH, back };
 }
 
 /**
@@ -365,52 +391,117 @@ function findGutter(d: Uint8Array, cols: number, rows: number): number | null {
  * partly in view), keep only the fully visible page. With both pages fully
  * visible the whole spread is kept.
  */
-function splitAtGutter(cv: CV, gray: CV, q: Quad): Quad {
+type Side = 'top' | 'right' | 'bottom' | 'left';
+
+function splitAtGutter(cv: CV, gray: CV, q: Quad): { quad: Quad; gutterSide: Side | null } {
   const W = gray.cols;
   const H = gray.rows;
   const g = new MatGuard();
   try {
-    const { w, h } = warpedSize(q);
-    const RW = 240;
-    const RH = Math.max(40, Math.round((RW * h) / w));
-    const srcPts = g.track(cv.matFromArray(4, 1, cv.CV_32FC2, q.flatMap((p) => [p.x, p.y])));
-    const dstPts = g.track(cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, RW, 0, RW, RH, 0, RH]));
-    const M = g.track(cv.getPerspectiveTransform(srcPts, dstPts));
-    const Minv = g.track(cv.getPerspectiveTransform(dstPts, srcPts));
-    const rect = g.track(new cv.Mat());
-    cv.warpPerspective(gray, rect, M, new cv.Size(RW, RH), cv.INTER_AREA, cv.BORDER_REPLICATE, new cv.Scalar());
+    const { rect, RW, RH, back } = rectify(cv, gray, q, g);
     const rectT = g.track(new cv.Mat());
     cv.transpose(rect, rectT);
-
-    const m = Minv.data64F as Float64Array;
-    const back = (x: number, y: number): Point => {
-      const z = m[6] * x + m[7] * y + m[8];
-      return { x: (m[0] * x + m[1] * y + m[2]) / z, y: (m[3] * x + m[4] * y + m[5]) / z };
-    };
     const touches = (part: Quad) => part.some((p) => p.x <= 4 || p.y <= 4 || p.x >= W - 5 || p.y >= H - 5);
-    const choose = (a: Quad, b: Quad): Quad => {
+    // a = left/top part, b = right/bottom part. Returns the kept part and the
+    // side of it that lies on the gutter.
+    const choose = (a: Quad, b: Quad, aSide: Side, bSide: Side) => {
       const ta = touches(a);
       const tb = touches(b);
       const keep = ta && !tb ? b : tb && !ta ? a : null;
-      if (!keep || polygonArea(keep) < polygonArea(q) * 0.25) return q;
-      return keep;
+      if (!keep || polygonArea(keep) < polygonArea(q) * 0.25) return null;
+      return { quad: keep, gutterSide: keep === a ? aSide : bSide };
     };
-
     const fv = findGutter(rect.data as Uint8Array, RW, RH);
     if (fv !== null) {
       const top = back(fv * RW, 0);
       const bot = back(fv * RW, RH);
-      return choose([q[0], top, bot, q[3]], [top, q[1], q[2], bot]);
+      const r = choose([q[0], top, bot, q[3]], [top, q[1], q[2], bot], 'right', 'left');
+      if (r) return r;
     }
     const fh = findGutter(rectT.data as Uint8Array, RH, RW);
     if (fh !== null) {
       const left = back(0, fh * RH);
       const right = back(RW, fh * RH);
-      return choose([q[0], q[1], right, left], [left, right, q[2], q[3]]);
+      const r = choose([q[0], q[1], right, left], [left, right, q[2], q[3]], 'bottom', 'top');
+      if (r) return r;
     }
-    return q;
+    return { quad: q, gutterSide: null };
   } catch (e) {
     console.warn('gutter check failed', e);
+    return { quad: q, gutterSide: null };
+  } finally {
+    g.release();
+  }
+}
+
+/**
+ * Pulls each corner inwards past a dark background strip left along a side
+ * (e.g. desk visible above the curved top of a book page). Corners move
+ * independently because such strips are usually wedge-shaped.
+ */
+function tightenToPaper(cv: CV, gray: CV, q: Quad, skip: Side | null): Quad {
+  const g = new MatGuard();
+  try {
+    const { rect, RW, RH, back } = rectify(cv, gray, q, g);
+    const d = rect.data as Uint8Array;
+    // paper level: bright percentile of the central area
+    const vals: number[] = [];
+    for (let y = Math.round(RH * 0.3); y < RH * 0.7; y += 2)
+      for (let x = Math.round(RW * 0.3); x < RW * 0.7; x += 2) vals.push(d[y * RW + x]);
+    vals.sort((a, b) => a - b);
+    const paper = vals[Math.floor(vals.length * 0.9)] ?? 255;
+    const dark = paper - 45;
+    if (dark < 40) return q;
+    const maxY = Math.round(RH * 0.12);
+    const maxX = Math.round(RW * 0.12);
+    // mean of a horizontal run of row y over [xa, xb)
+    const rowMean = (y: number, xa: number, xb: number) => {
+      let s = 0;
+      for (let x = xa; x < xb; x++) s += d[y * RW + x];
+      return s / Math.max(1, xb - xa);
+    };
+    const colMean = (x: number, ya: number, yb: number) => {
+      let s = 0;
+      for (let y = ya; y < yb; y++) s += d[y * RW + x];
+      return s / Math.max(1, yb - ya);
+    };
+    const third = (n: number) => [0, Math.round(n / 3), Math.round((2 * n) / 3), n];
+    const tx = third(RW);
+    const ty = third(RH);
+    // depth of the dark strip from one side, measured over one third
+    const fromTop = (xa: number, xb: number) => {
+      let k = 0;
+      while (k < maxY && rowMean(k, xa, xb) < dark) k++;
+      return k > 0 && k < maxY ? k + 1 : 0;
+    };
+    const fromBottom = (xa: number, xb: number) => {
+      let k = 0;
+      while (k < maxY && rowMean(RH - 1 - k, xa, xb) < dark) k++;
+      return k > 0 && k < maxY ? k + 1 : 0;
+    };
+    const fromLeft = (ya: number, yb: number) => {
+      let k = 0;
+      while (k < maxX && colMean(k, ya, yb) < dark) k++;
+      return k > 0 && k < maxX ? k + 1 : 0;
+    };
+    const fromRight = (ya: number, yb: number) => {
+      let k = 0;
+      while (k < maxX && colMean(RW - 1 - k, ya, yb) < dark) k++;
+      return k > 0 && k < maxX ? k + 1 : 0;
+    };
+    // The gutter side is never trimmed: the shading there is part of the page.
+    const tlY = skip === 'top' ? 0 : fromTop(tx[0], tx[1]);
+    const trY = skip === 'top' ? 0 : fromTop(tx[2], tx[3]);
+    const blY = skip === 'bottom' ? 0 : fromBottom(tx[0], tx[1]);
+    const brY = skip === 'bottom' ? 0 : fromBottom(tx[2], tx[3]);
+    const tlX = skip === 'left' ? 0 : fromLeft(ty[0], ty[1]);
+    const blX = skip === 'left' ? 0 : fromLeft(ty[2], ty[3]);
+    const trX = skip === 'right' ? 0 : fromRight(ty[0], ty[1]);
+    const brX = skip === 'right' ? 0 : fromRight(ty[2], ty[3]);
+    if (!tlY && !trY && !blY && !brY && !tlX && !blX && !trX && !brX) return q;
+    return [back(tlX, tlY), back(RW - trX, trY), back(RW - brX, RH - brY), back(blX, RH - blY)];
+  } catch (e) {
+    console.warn('tighten failed', e);
     return q;
   } finally {
     g.release();
@@ -500,7 +591,9 @@ export function detectDocument(cv: CV, src: CV, workSize = 480, minAreaRatio = 0
     let pick = scored[0];
     for (const c of scored) if (value(c) > value(pick)) pick = c;
     // Open book partly in view → keep the fully visible page.
-    const quad = splitAtGutter(cv, blur, pick.quad);
+    // Then trim any dark background strip left along the sides.
+    const split = splitAtGutter(cv, blur, pick.quad);
+    const quad = tightenToPaper(cv, blur, split.quad, split.gutterSide);
 
     // Edges were dilated, so contours sit just outside the border:
     // pull corners ~0.8% towards the centre to avoid a strip of background.
