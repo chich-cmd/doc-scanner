@@ -1,0 +1,4 @@
+node_modules
+dist
+public/opencv
+dev-dist
