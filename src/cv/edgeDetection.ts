@@ -1,5 +1,6 @@
 import { MatGuard, type CV } from '../lib/opencv';
 import type { Point, Quad } from '../types';
+import { warpedSize } from './perspectiveWarp';
 
 /** Orders 4 arbitrary points as TL, TR, BR, BL. */
 export function orderQuad(pts: Point[]): Quad {
@@ -294,6 +295,129 @@ function edgeSupport(gray: Uint8Array, W: number, H: number, q: Quad): number {
 }
 
 /**
+ * Looks for a dark "valley" running across the whole profile direction — the
+ * shaded gutter of an open book — in a rectified gray image (rows x cols).
+ * Returns the column fraction (0..1) or null.
+ */
+function findGutter(d: Uint8Array, cols: number, rows: number): number | null {
+  const y0 = Math.floor(rows * 0.1);
+  const y1 = Math.ceil(rows * 0.9);
+  const bands = 8;
+  const prof = (ya: number, yb: number) => {
+    const p = new Float32Array(cols);
+    for (let y = ya; y < yb; y++) for (let x = 0; x < cols; x++) p[x] += d[y * cols + x];
+    for (let x = 0; x < cols; x++) p[x] /= Math.max(1, yb - ya);
+    // box smoothing (suppresses thin printed rules, keeps wide shading)
+    const r = Math.max(2, Math.round(cols / 60));
+    const s = new Float32Array(cols);
+    for (let x = 0; x < cols; x++) {
+      let acc = 0;
+      let n = 0;
+      for (let k = -r; k <= r; k++) {
+        const xx = x + k;
+        if (xx >= 0 && xx < cols) {
+          acc += p[xx];
+          n++;
+        }
+      }
+      s[x] = acc / n;
+    }
+    return s;
+  };
+  const near = Math.round(cols * 0.05);
+  const far = Math.round(cols * 0.12);
+  const depthAt = (p: Float32Array, c: number) => {
+    let l = 0;
+    let r = 0;
+    for (let k = near; k <= far; k++) {
+      l += p[Math.max(0, c - k)];
+      r += p[Math.min(cols - 1, c + k)];
+    }
+    const n = far - near + 1;
+    return Math.min(l / n, r / n) - p[c];
+  };
+  const whole = prof(y0, y1);
+  let best = -1;
+  let bestD = 0;
+  for (let c = Math.round(cols * 0.15); c <= Math.round(cols * 0.85); c++) {
+    const dd = depthAt(whole, c);
+    if (dd > bestD) {
+      bestD = dd;
+      best = c;
+    }
+  }
+  if (best < 0 || bestD < 18) return null;
+  // The gutter spans the full height: most horizontal bands must show it.
+  let hits = 0;
+  const bh = (y1 - y0) / bands;
+  for (let b = 0; b < bands; b++) {
+    const p = prof(Math.round(y0 + b * bh), Math.round(y0 + (b + 1) * bh));
+    let dmax = -255;
+    for (let c = best - near; c <= best + near; c++) if (c >= 0 && c < cols) dmax = Math.max(dmax, depthAt(p, c));
+    if (dmax >= 10) hits++;
+  }
+  return hits >= bands - 2 ? best / cols : null;
+}
+
+/**
+ * Open book handling: if the detected sheet contains a book gutter and the
+ * part on one side of it runs into the picture frame (the neighbouring page,
+ * partly in view), keep only the fully visible page. With both pages fully
+ * visible the whole spread is kept.
+ */
+function splitAtGutter(cv: CV, gray: CV, q: Quad): Quad {
+  const W = gray.cols;
+  const H = gray.rows;
+  const g = new MatGuard();
+  try {
+    const { w, h } = warpedSize(q);
+    const RW = 240;
+    const RH = Math.max(40, Math.round((RW * h) / w));
+    const srcPts = g.track(cv.matFromArray(4, 1, cv.CV_32FC2, q.flatMap((p) => [p.x, p.y])));
+    const dstPts = g.track(cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, RW, 0, RW, RH, 0, RH]));
+    const M = g.track(cv.getPerspectiveTransform(srcPts, dstPts));
+    const Minv = g.track(cv.getPerspectiveTransform(dstPts, srcPts));
+    const rect = g.track(new cv.Mat());
+    cv.warpPerspective(gray, rect, M, new cv.Size(RW, RH), cv.INTER_AREA, cv.BORDER_REPLICATE, new cv.Scalar());
+    const rectT = g.track(new cv.Mat());
+    cv.transpose(rect, rectT);
+
+    const m = Minv.data64F as Float64Array;
+    const back = (x: number, y: number): Point => {
+      const z = m[6] * x + m[7] * y + m[8];
+      return { x: (m[0] * x + m[1] * y + m[2]) / z, y: (m[3] * x + m[4] * y + m[5]) / z };
+    };
+    const touches = (part: Quad) => part.some((p) => p.x <= 4 || p.y <= 4 || p.x >= W - 5 || p.y >= H - 5);
+    const choose = (a: Quad, b: Quad): Quad => {
+      const ta = touches(a);
+      const tb = touches(b);
+      const keep = ta && !tb ? b : tb && !ta ? a : null;
+      if (!keep || polygonArea(keep) < polygonArea(q) * 0.25) return q;
+      return keep;
+    };
+
+    const fv = findGutter(rect.data as Uint8Array, RW, RH);
+    if (fv !== null) {
+      const top = back(fv * RW, 0);
+      const bot = back(fv * RW, RH);
+      return choose([q[0], top, bot, q[3]], [top, q[1], q[2], bot]);
+    }
+    const fh = findGutter(rectT.data as Uint8Array, RH, RW);
+    if (fh !== null) {
+      const left = back(0, fh * RH);
+      const right = back(RW, fh * RH);
+      return choose([q[0], q[1], right, left], [left, right, q[2], q[3]]);
+    }
+    return q;
+  } catch (e) {
+    console.warn('gutter check failed', e);
+    return q;
+  } finally {
+    g.release();
+  }
+}
+
+/**
  * Finds the document (the sheet of paper, not boxes printed on it) in an
  * RGBA/RGB/gray Mat. Candidates from several strategies are pooled and the
  * LARGEST plausible quad wins — the sheet always encloses any printed table
@@ -375,7 +499,8 @@ export function detectDocument(cv: CV, src: CV, workSize = 480, minAreaRatio = 0
     const value = (c: { area: number; s: number }) => c.area * c.s ** 4;
     let pick = scored[0];
     for (const c of scored) if (value(c) > value(pick)) pick = c;
-    const quad = pick.quad;
+    // Open book partly in view → keep the fully visible page.
+    const quad = splitAtGutter(cv, blur, pick.quad);
 
     // Edges were dilated, so contours sit just outside the border:
     // pull corners ~0.8% towards the centre to avoid a strip of background.

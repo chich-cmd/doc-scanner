@@ -38,36 +38,65 @@ function normalizeIllumination(cv: CV, rgb: CV) {
   }
 }
 
+/** Sensor-noise suppression before illumination division (dividing a dark,
+ *  noisy photo by its background map amplifies grain). Edge-preserving. */
+function denoise(cv: CV, rgb: CV) {
+  cv.medianBlur(rgb, rgb, 3);
+}
+
+/**
+ * Chroma cleanup in HSV: near-neutral pixels (paper, black/gray ink, and the
+ * colored speckle noise of indoor phone photos) become fully neutral; real
+ * colors (red titles, highlighters, stamps) are kept and optionally boosted.
+ */
+function cleanChroma(cv: CV, rgb: CV, boost: number) {
+  const g = new MatGuard();
+  try {
+    const hsv = g.track(new cv.Mat());
+    cv.cvtColor(rgb, hsv, cv.COLOR_RGB2HSV);
+    const d = hsv.data as Uint8Array;
+    const n = hsv.rows * hsv.cols;
+    const lo = 38; // below: noise / tint → neutral
+    const hi = 70; // above: real color → boosted
+    for (let i = 0; i < n; i++) {
+      const j = i * 3;
+      const sat = d[j + 1];
+      const val = d[j + 2];
+      let out: number;
+      if (sat <= lo || val < 50) out = 0;
+      else if (sat >= hi) out = Math.min(255, sat * boost);
+      else out = ((sat - lo) / (hi - lo)) * Math.min(255, hi * boost);
+      d[j + 1] = out;
+    }
+    cv.cvtColor(hsv, rgb, cv.COLOR_HSV2RGB);
+  } finally {
+    g.release();
+  }
+}
+
 /** Shadow removal: dilate+blur illumination map, then src / bg. */
 export function shadowRemoval(cv: CV, rgb: CV) {
+  denoise(cv, rgb);
   normalizeIllumination(cv, rgb);
   // Mild stretch so near-white paper becomes pure white and ink stays crisp.
-  rgb.convertTo(rgb, -1, 1.08, -255 * 0.08);
+  rgb.convertTo(rgb, -1, 1.1, -255 * 0.1);
+  cleanChroma(cv, rgb, 1);
 }
 
 /** CamScanner-style "magic color": flat white paper, deep text, vivid color. */
 export function magicColor(cv: CV, rgb: CV) {
   const g = new MatGuard();
   try {
+    denoise(cv, rgb);
     normalizeIllumination(cv, rgb);
     // Contrast curve anchored at white: whites stay white, ink gets darker.
     rgb.convertTo(rgb, -1, 1.35, -255 * 0.35);
-
-    // Saturation boost in HSV.
-    const hsv = g.track(new cv.Mat());
-    cv.cvtColor(rgb, hsv, cv.COLOR_RGB2HSV);
-    const ch = g.track(new cv.MatVector());
-    cv.split(hsv, ch);
-    const s = ch.get(1);
-    try {
-      s.convertTo(s, -1, 1.4, 0);
-      ch.set(1, s);
-    } finally {
-      s.delete();
-    }
-    cv.merge(ch, hsv);
-    cv.cvtColor(hsv, rgb, cv.COLOR_HSV2RGB);
-
+    // Near-white → pure white (removes residual paper grain/texture).
+    const hiMask = g.track(new cv.Mat());
+    cv.threshold(rgb, hiMask, 222, 255, cv.THRESH_BINARY);
+    cv.bitwise_or(rgb, hiMask, rgb);
+    // Neutral paper/text, vivid real colors (no colored grain).
+    cleanChroma(cv, rgb, 1.35);
     // Unsharp mask for crisper glyph edges.
     const blur = g.track(new cv.Mat());
     cv.GaussianBlur(rgb, blur, new cv.Size(0, 0), 1.6);
