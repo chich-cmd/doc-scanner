@@ -159,6 +159,70 @@ interface Candidate {
 }
 
 /** Collects every plausible document quad from a binary image. */
+/** Quads assembled from long straight edge segments: catches outlines whose
+ *  contour is broken (blurred corner, page joined to its neighbour). */
+function lineQuads(cv: CV, edges: CV, W: number, H: number, minArea: number, out: Candidate[]) {
+  const lines = new cv.Mat();
+  try {
+    const minLen = Math.round(Math.min(W, H) * 0.22);
+    cv.HoughLinesP(edges, lines, 1, Math.PI / 180, Math.round(minLen * 0.6), minLen, 6);
+    type L = { a: Point; b: Point; len: number; th: number; rho: number };
+    const hs: L[] = [];
+    const vs: L[] = [];
+    const d = lines.data32S as Int32Array;
+    // output layout differs between builds (N×1 or 1×N of Vec4i)
+    for (let i = 0; i < d.length / 4; i++) {
+      const a = { x: d[i * 4], y: d[i * 4 + 1] };
+      const b = { x: d[i * 4 + 2], y: d[i * 4 + 3] };
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const len = Math.hypot(dx, dy);
+      // normal form: x cos th + y sin th = rho
+      let th = Math.atan2(dx, -dy);
+      if (th < 0) th += Math.PI;
+      const rho = a.x * Math.cos(th) + a.y * Math.sin(th);
+      const l = { a, b, len, th, rho };
+      (Math.abs(dx) >= Math.abs(dy) ? hs : vs).push(l);
+    }
+    const dedupe = (ls: L[]) => {
+      ls.sort((p, q) => q.len - p.len);
+      const keep: L[] = [];
+      for (const l of ls) {
+        if (keep.some((k) => Math.abs(k.th - l.th) < 0.07 && Math.abs(k.rho - l.rho) < 6)) continue;
+        keep.push(l);
+        if (keep.length >= 10) break;
+      }
+      return keep;
+    };
+    const H2 = dedupe(hs);
+    const V2 = dedupe(vs);
+    const cross = (p: L, q: L): Point | null => {
+      const x1 = p.a.x, y1 = p.a.y, x2 = p.b.x, y2 = p.b.y;
+      const x3 = q.a.x, y3 = q.a.y, x4 = q.b.x, y4 = q.b.y;
+      const den = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4);
+      if (Math.abs(den) < 1e-6) return null;
+      const t = ((x1 - x3) * (y3 - y4) - (y1 - y3) * (x3 - x4)) / den;
+      return { x: x1 + t * (x2 - x1), y: y1 + t * (y2 - y1) };
+    };
+    const inFrame = (p: Point) => p.x > -W * 0.02 && p.x < W * 1.02 && p.y > -H * 0.02 && p.y < H * 1.02;
+    for (let i = 0; i < H2.length; i++)
+      for (let j = i + 1; j < H2.length; j++)
+        for (let k = 0; k < V2.length; k++)
+          for (let m = k + 1; m < V2.length; m++) {
+            const pts = [cross(H2[i], V2[k]), cross(H2[i], V2[m]), cross(H2[j], V2[m]), cross(H2[j], V2[k])];
+            if (pts.some((p) => !p || !inFrame(p))) continue;
+            const q = orderQuad(
+              (pts as Point[]).map((p) => ({ x: Math.min(W - 1, Math.max(0, p.x)), y: Math.min(H - 1, Math.max(0, p.y)) })),
+            );
+            if (!plausibleQuad(q)) continue;
+            const area = polygonArea(q);
+            if (area >= minArea) out.push({ quad: q, area });
+          }
+  } finally {
+    lines.delete();
+  }
+}
+
 function collectQuads(
   cv: CV,
   bin: CV,
@@ -210,7 +274,20 @@ function isFrameCorner(p: Point, W: number, H: number) {
   return (p.x <= m || p.x >= W - 1 - m) && (p.y <= m || p.y >= H - 1 - m);
 }
 
-function edgeSupport(gray: Uint8Array, W: number, H: number, q: Quad): number {
+function pointInQuad(q: Quad, p: Point): boolean {
+  let sgn = 0;
+  for (let i = 0; i < 4; i++) {
+    const a = q[i];
+    const b = q[(i + 1) % 4];
+    const c = Math.sign((b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x));
+    if (c === 0) continue;
+    if (sgn === 0) sgn = c;
+    else if (c !== sgn) return false;
+  }
+  return true;
+}
+
+function edgeSupport(gray: Uint8Array, W: number, H: number, q: Quad, sign = 1): number {
   const cx = q.reduce((s, p) => s + p.x, 0) / 4;
   const cy = q.reduce((s, p) => s + p.y, 0) / 4;
   const at = (x: number, y: number) => {
@@ -270,7 +347,7 @@ function edgeSupport(gray: Uint8Array, W: number, H: number, q: Quad): number {
         for (const d of [2, 3, 5]) {
           const inside = at(px + nx * d, py + ny * d);
           const outside = at(px - nx * d, py - ny * d);
-          best = Math.max(best, inside - outside);
+          best = Math.max(best, sign * (inside - outside));
         }
       }
       if (best >= 7) ok++;
@@ -282,6 +359,8 @@ function edgeSupport(gray: Uint8Array, W: number, H: number, q: Quad): number {
     sides++;
   }
   if (sides < 2) return -1;
+  // A dark object (book cover) must be fully in view: all four sides checked.
+  if (sign < 0 && sides < 4) return -1;
   // With only two visible sides (sheet runs off two frame edges) a pair of
   // background lines could fake it, so demand a strong paper/desk contrast.
   const sup = sides >= 3 ? sideOk : sideStrong;
@@ -653,6 +732,7 @@ export function detectDocument(cv: CV, src: CV, workSize = 480, minAreaRatio = 0
     const white = new cv.Scalar(255);
     for (const [img, lo, hi] of edgeRuns) {
       cv.Canny(img, edges, lo, hi);
+      if (img === blur && (lo === 40 || lo === 20)) lineQuads(cv, edges, W, H, minArea, cands);
       cv.dilate(edges, edges, k3, new cv.Point(-1, -1), 1);
       collectQuads(cv, edges, minArea, cv.RETR_LIST, false, cands);
       // Same edges closed by the frame: a sheet running off the picture
@@ -677,18 +757,30 @@ export function detectDocument(cv: CV, src: CV, workSize = 480, minAreaRatio = 0
     const gdata = blur.data as Uint8Array;
     const frame = W * H;
     const scored = cands
-      .map((c) => ({ ...c, s: edgeSupport(gdata, W, H, c.quad) }))
+      .map((c) => {
+        const light = edgeSupport(gdata, W, H, c.quad);
+        // Dark documents (book covers) on a lighter surface: opposite polarity.
+        const dark = edgeSupport(gdata, W, H, c.quad, -1) * 0.9;
+        return { ...c, s: Math.max(light, dark), dark: dark > light };
+      })
       .filter((c) => c.s >= 0.6 && c.area < frame * 0.97);
     if (!scored.length) return null;
     // Bigger is better (the sheet encloses printed boxes), but a weakly
-    // supported outline is heavily penalized.
-    const value = (c: { area: number; s: number }) => c.area * c.s ** 4;
+    // supported outline is heavily penalized. People aim the document at the
+    // middle of the screen: an outline away from the centre (a pillow, the
+    // desk edge) is heavily penalized.
+    const centre = { x: W / 2, y: H / 2 };
+    const value = (c: { area: number; s: number; quad: Quad }) =>
+      c.area * c.s ** 4 * (pointInQuad(c.quad, centre) ? 1 : 0.15);
     let pick = scored[0];
     for (const c of scored) if (value(c) > value(pick)) pick = c;
     // Open book partly in view → keep the fully visible page.
     // Then trim any dark background strip left along the sides.
-    const split = splitAtGutter(cv, blur, pick.quad);
-    const quad = tightenToPaper(cv, blur, split.quad, split.gutterSide);
+    let quad = pick.quad;
+    if (!pick.dark) {
+      const split = splitAtGutter(cv, blur, pick.quad);
+      quad = tightenToPaper(cv, blur, split.quad, split.gutterSide);
+    }
 
     // Edges were dilated, so contours sit just outside the border:
     // pull corners ~0.8% towards the centre to avoid a strip of background.
