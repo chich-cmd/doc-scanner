@@ -287,7 +287,15 @@ function pointInQuad(q: Quad, p: Point): boolean {
   return true;
 }
 
+/** Set by edgeSupport: the score was reached by ignoring one weak side along
+ *  which the paper continues (the fold of an open book). */
+let lastWeakGutter = false;
+
 function edgeSupport(gray: Uint8Array, W: number, H: number, q: Quad, sign = 1): number {
+  lastWeakGutter = false;
+  const okT = sign > 0 ? 7 : 25;
+  const strongT = sign > 0 ? 20 : 45;
+  const sideCont: boolean[] = [];
   const cx = q.reduce((s, p) => s + p.x, 0) / 4;
   const cy = q.reduce((s, p) => s + p.y, 0) / 4;
   const at = (x: number, y: number) => {
@@ -303,10 +311,40 @@ function edgeSupport(gray: Uint8Array, W: number, H: number, q: Quad, sign = 1):
   let minSide = 1;
   const sideOk: number[] = [];
   const sideStrong: number[] = [];
+  // Typical paper brightness inside the quad.
+  const interior: number[] = [];
+  for (let u = 1; u < 10; u++)
+    for (let v = 1; v < 10; v++) {
+      const U = u / 10;
+      const V = v / 10;
+      const x = (1 - V) * ((1 - U) * q[0].x + U * q[1].x) + V * ((1 - U) * q[3].x + U * q[2].x);
+      const y = (1 - V) * ((1 - U) * q[0].y + U * q[1].y) + V * ((1 - U) * q[3].y + U * q[2].y);
+      interior.push(at(x, y));
+    }
+  interior.sort((p, r) => p - r);
+  const paperLevel = interior[Math.floor(interior.length * 0.75)];
   for (let i = 0; i < 4; i++) {
     const a = q[i];
     const b = q[(i + 1) % 4];
-    if (onBorder(a, b)) continue;
+    if (onBorder(a, b)) {
+      // A sheet clipped by the picture: what touches the frame must be paper
+      // too (not a hand or the desk running out of view).
+      if (sign > 0) {
+        let n = 0;
+        let bright = 0;
+        for (let k = 1; k < 16; k++) {
+          const t = k / 16;
+          const x = a.x + (b.x - a.x) * t;
+          const y = a.y + (b.y - a.y) * t;
+          const xi = x <= m ? 5 : x >= W - 1 - m ? W - 6 : x;
+          const yi = y <= m ? 5 : y >= H - 1 - m ? H - 6 : y;
+          n++;
+          if (at(xi, yi) >= paperLevel - 35) bright++;
+        }
+        if (bright < n * 0.6) return 0;
+      }
+      continue;
+    }
     const len = Math.hypot(b.x - a.x, b.y - a.y);
     if (len < 8) continue;
     let nx = -(b.y - a.y) / len;
@@ -350,13 +388,37 @@ function edgeSupport(gray: Uint8Array, W: number, H: number, q: Quad, sign = 1):
           best = Math.max(best, sign * (inside - outside));
         }
       }
-      if (best >= 7) ok++;
-      if (best >= 20) strong++;
+      if (best >= okT) ok++;
+      if (best >= strongT) strong++;
     }
     if (used < (N * (t1 - t0)) / 3) continue;
+    // Does bright paper simply continue across this side (book fold)?
+    let ins = 0;
+    let outs = 0;
+    for (let k = 1; k <= 8; k++) {
+      const t = t0 + ((t1 - t0) * k) / 9;
+      const x = a.x + (b.x - a.x) * t;
+      const y = a.y + (b.y - a.y) * t;
+      ins += at(x + nx * 10, y + ny * 10);
+      outs += at(x - nx * 10, y - ny * 10);
+    }
+    ins /= 8;
+    outs /= 8;
+    sideCont.push(Math.abs(ins - outs) < 22 && ins > 110 && outs > 110);
     sideOk.push(ok / used);
     sideStrong.push(strong / used);
     sides++;
+  }
+  // Open book: one side may run along the fold, where the neighbouring page
+  // continues the paper and there is no contrast. Ignore that single side.
+  if (sign > 0 && sides >= 3) {
+    const weak = sideOk.map((v, i) => (v < 0.45 ? i : -1)).filter((i) => i >= 0);
+    if (weak.length === 1 && sideCont[weak[0]]) {
+      sideOk.splice(weak[0], 1);
+      sideStrong.splice(weak[0], 1);
+      sides--;
+      lastWeakGutter = true;
+    }
   }
   if (sides < 2) return -1;
   // A dark object (book cover) must be fully in view: all four sides checked.
@@ -539,7 +601,33 @@ function rectify(cv: CV, gray: CV, q: Quad, g: MatGuard, RW = 240) {
  */
 type Side = 'top' | 'right' | 'bottom' | 'left';
 
-function splitAtGutter(cv: CV, gray: CV, q: Quad): { quad: Quad; gutterSide: Side | null } {
+/** Long near-vertical line spanning (almost) the full height of the rectified
+ *  page, away from its outer edges: the edge of a curled facing page. */
+function findSlantedFold(cv: CV, rect: CV, RW: number, RH: number, g: MatGuard): { xt: number; xb: number } | null {
+  const e = g.track(new cv.Mat());
+  cv.Canny(rect, e, 10, 30);
+  const lines = g.track(new cv.Mat());
+  const minLen = Math.round(RH * 0.35);
+  cv.HoughLinesP(e, lines, 1, Math.PI / 180, Math.round(minLen * 0.5), minLen, 12);
+  const d = lines.data32S as Int32Array;
+  let best: { xt: number; xb: number; len: number } | null = null;
+  for (let i = 0; i < d.length / 4; i++) {
+    const x1 = d[i * 4], y1 = d[i * 4 + 1], x2 = d[i * 4 + 2], y2 = d[i * 4 + 3];
+    const dy = y2 - y1;
+    const dx = x2 - x1;
+    if (Math.abs(dx) > Math.abs(dy) * 0.45 || dy === 0) continue;
+    const len = Math.hypot(dx, dy);
+    const xt = x1 - (dx * y1) / dy;
+    const xb = x1 + (dx * (RH - y1)) / dy;
+    const lo = RW * 0.03;
+    const hi = RW * 0.97;
+    if (xt < lo || xt > hi || xb < lo || xb > hi) continue;
+    if (!best || len > best.len) best = { xt, xb, len };
+  }
+  return best;
+}
+
+function splitAtGutter(cv: CV, gray: CV, q: Quad, isBook = false): { quad: Quad; gutterSide: Side | null } {
   const W = gray.cols;
   const H = gray.rows;
   const g = new MatGuard();
@@ -588,9 +676,21 @@ function splitAtGutter(cv: CV, gray: CV, q: Quad): { quad: Quad; gutterSide: Sid
       // facing pages' text counts as evidence for picking a page without a
       // frame cue.
       const gapAlways = gap ?? findGap(rect.data as Uint8Array, RW, RH);
-      const strong = gapAlways !== null && gapAlways.w >= 0.07;
+      const strong = isBook || (gapAlways !== null && gapAlways.w >= 0.07 && gapAlways.f > 0.3 && gapAlways.f < 0.7);
       const r = choose([q[0], top, bot, q[3]], [top, q[1], q[2], bot], 'right', 'left', strong);
       if (r) return r;
+    }
+    // Curled neighbouring page: its edge crosses this page as a long, slanted
+    // line running the whole height. Only looked for when the outline already
+    // suggests a book (fold side or neighbour page running off the picture).
+    if (isBook || touches(q)) {
+      const fold = findSlantedFold(cv, rect, RW, RH, g);
+      if (fold) {
+        const top = back(fold.xt, 0);
+        const bot = back(fold.xb, RH);
+        const r = choose([q[0], top, bot, q[3]], [top, q[1], q[2], bot], 'right', 'left', isBook);
+        if (r) return r;
+      }
     }
     const fh = findGutter(rectT.data as Uint8Array, RH, RW, false);
     if (fh !== null) {
@@ -758,10 +858,12 @@ export function detectDocument(cv: CV, src: CV, workSize = 480, minAreaRatio = 0
     const frame = W * H;
     const scored = cands
       .map((c) => {
-        const light = edgeSupport(gdata, W, H, c.quad);
+        let light = edgeSupport(gdata, W, H, c.quad);
+        const book = lastWeakGutter;
+        if (book) light *= 0.9;
         // Dark documents (book covers) on a lighter surface: opposite polarity.
         const dark = edgeSupport(gdata, W, H, c.quad, -1) * 0.9;
-        return { ...c, s: Math.max(light, dark), dark: dark > light };
+        return { ...c, s: Math.max(light, dark), dark: dark > light, book: book && light >= dark };
       })
       .filter((c) => c.s >= 0.6 && c.area < frame * 0.97);
     if (!scored.length) return null;
@@ -778,7 +880,7 @@ export function detectDocument(cv: CV, src: CV, workSize = 480, minAreaRatio = 0
     // Then trim any dark background strip left along the sides.
     let quad = pick.quad;
     if (!pick.dark) {
-      const split = splitAtGutter(cv, blur, pick.quad);
+      const split = splitAtGutter(cv, blur, pick.quad, pick.book);
       quad = tightenToPaper(cv, blur, split.quad, split.gutterSide);
     }
 
